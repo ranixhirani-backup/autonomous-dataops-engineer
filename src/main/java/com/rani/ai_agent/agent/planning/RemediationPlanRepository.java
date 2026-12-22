@@ -39,12 +39,14 @@ public class RemediationPlanRepository {
                     target_ingestion_run_id, target_transformation_run_id,
                     rationale, parameters_json, estimated_affected_rows, risk_level,
                     idempotency_key, approved_by, approved_at, rejection_reason,
+                    approved_preview_id, approved_preview_version, approved_preview_fingerprint,
                     created_at, updated_at
                 ) VALUES (
                     :id, :incidentId, :investigationId, :actionType, :approvalStatus,
                     :targetIngestionRunId, :targetTransformationRunId,
                     :rationale, :parametersJson, :estimatedAffectedRows, :riskLevel,
                     :idempotencyKey, :approvedBy, :approvedAt, :rejectionReason,
+                    :approvedPreviewId, :approvedPreviewVersion, :approvedPreviewFingerprint,
                     :createdAt, :updatedAt
                 )
                 """;
@@ -64,6 +66,9 @@ public class RemediationPlanRepository {
                 .param("approvedBy", plan.approvedBy(), Types.VARCHAR)
                 .param("approvedAt", toOffsetDateTime(plan.approvedAt()), Types.TIMESTAMP_WITH_TIMEZONE)
                 .param("rejectionReason", plan.rejectionReason(), Types.VARCHAR)
+                .param("approvedPreviewId", plan.approvedPreviewId(), Types.OTHER)
+                .param("approvedPreviewVersion", plan.approvedPreviewVersion(), Types.INTEGER)
+                .param("approvedPreviewFingerprint", plan.approvedPreviewFingerprint(), Types.VARCHAR)
                 .param("createdAt", toOffsetDateTime(plan.createdAt()))
                 .param("updatedAt", toOffsetDateTime(plan.updatedAt()))
                 .update();
@@ -96,15 +101,70 @@ public class RemediationPlanRepository {
                 .update();
     }
 
+    public void updateApprovalWithPreview(
+            UUID id,
+            PlanApprovalStatus approvalStatus,
+            String approvedBy,
+            Instant approvedAt,
+            String rejectionReason,
+            UUID approvedPreviewId,
+            Integer approvedPreviewVersion,
+            String approvedPreviewFingerprint,
+            Instant updatedAt
+    ) {
+        String sql = """
+                UPDATE remediation_plan
+                SET approval_status = :approvalStatus,
+                    approved_by = :approvedBy,
+                    approved_at = :approvedAt,
+                    rejection_reason = :rejectionReason,
+                    approved_preview_id = :approvedPreviewId,
+                    approved_preview_version = :approvedPreviewVersion,
+                    approved_preview_fingerprint = :approvedPreviewFingerprint,
+                    updated_at = :updatedAt
+                WHERE id = :id
+                """;
+        jdbcClient.sql(sql)
+                .param("id", id)
+                .param("approvalStatus", approvalStatus.name())
+                .param("approvedBy", approvedBy, Types.VARCHAR)
+                .param("approvedAt", toOffsetDateTime(approvedAt), Types.TIMESTAMP_WITH_TIMEZONE)
+                .param("rejectionReason", rejectionReason, Types.VARCHAR)
+                .param("approvedPreviewId", approvedPreviewId, Types.OTHER)
+                .param("approvedPreviewVersion", approvedPreviewVersion, Types.INTEGER)
+                .param("approvedPreviewFingerprint", approvedPreviewFingerprint, Types.VARCHAR)
+                .param("updatedAt", toOffsetDateTime(updatedAt))
+                .update();
+    }
+
     public Optional<RemediationPlan> findById(UUID id) {
         String sql = """
                 SELECT id, incident_id, investigation_id, action_type, approval_status,
                        target_ingestion_run_id, target_transformation_run_id,
                        rationale, parameters_json, estimated_affected_rows, risk_level,
                        idempotency_key, approved_by, approved_at, rejection_reason,
+                       approved_preview_id, approved_preview_version, approved_preview_fingerprint,
                        created_at, updated_at
                 FROM remediation_plan
                 WHERE id = :id
+                """;
+        return jdbcClient.sql(sql)
+                .param("id", id)
+                .query(this::mapRow)
+                .optional();
+    }
+
+    public Optional<RemediationPlan> findByIdForUpdate(UUID id) {
+        String sql = """
+                SELECT id, incident_id, investigation_id, action_type, approval_status,
+                       target_ingestion_run_id, target_transformation_run_id,
+                       rationale, parameters_json, estimated_affected_rows, risk_level,
+                       idempotency_key, approved_by, approved_at, rejection_reason,
+                       approved_preview_id, approved_preview_version, approved_preview_fingerprint,
+                       created_at, updated_at
+                FROM remediation_plan
+                WHERE id = :id
+                FOR UPDATE
                 """;
         return jdbcClient.sql(sql)
                 .param("id", id)
@@ -118,6 +178,7 @@ public class RemediationPlanRepository {
                        target_ingestion_run_id, target_transformation_run_id,
                        rationale, parameters_json, estimated_affected_rows, risk_level,
                        idempotency_key, approved_by, approved_at, rejection_reason,
+                       approved_preview_id, approved_preview_version, approved_preview_fingerprint,
                        created_at, updated_at
                 FROM remediation_plan
                 WHERE incident_id = :incidentId
@@ -136,6 +197,7 @@ public class RemediationPlanRepository {
                        target_ingestion_run_id, target_transformation_run_id,
                        rationale, parameters_json, estimated_affected_rows, risk_level,
                        idempotency_key, approved_by, approved_at, rejection_reason,
+                       approved_preview_id, approved_preview_version, approved_preview_fingerprint,
                        created_at, updated_at
                 FROM remediation_plan
                 WHERE incident_id = :incidentId AND approval_status = 'PENDING_APPROVAL'
@@ -165,6 +227,9 @@ public class RemediationPlanRepository {
                 rs.getString("approved_by"),
                 toInstant(rs.getObject("approved_at", OffsetDateTime.class)),
                 rs.getString("rejection_reason"),
+                rs.getObject("approved_preview_id", UUID.class),
+                rs.getObject("approved_preview_version", Integer.class),
+                rs.getString("approved_preview_fingerprint"),
                 toInstant(rs.getObject("created_at", OffsetDateTime.class)),
                 toInstant(rs.getObject("updated_at", OffsetDateTime.class))
         );

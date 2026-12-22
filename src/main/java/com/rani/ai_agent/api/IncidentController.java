@@ -5,6 +5,11 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.UUID;
 
+import com.rani.ai_agent.agent.planning.RemediationActionType;
+import com.rani.ai_agent.agent.planning.RemediationPlan;
+import com.rani.ai_agent.agent.planning.RemediationPlanRepository;
+import com.rani.ai_agent.agent.remediation.DeduplicationPreview;
+import com.rani.ai_agent.agent.remediation.DeduplicationPreviewRepository;
 import com.rani.ai_agent.incident.model.Incident;
 import com.rani.ai_agent.incident.model.IncidentEvent;
 import com.rani.ai_agent.incident.model.IncidentEventType;
@@ -31,9 +36,17 @@ import org.springframework.web.server.ResponseStatusException;
 public class IncidentController {
 
     private final IncidentService incidentService;
+    private final RemediationPlanRepository planRepository;
+    private final DeduplicationPreviewRepository previewRepository;
 
-    public IncidentController(IncidentService incidentService) {
+    public IncidentController(
+            IncidentService incidentService,
+            RemediationPlanRepository planRepository,
+            DeduplicationPreviewRepository previewRepository
+    ) {
         this.incidentService = incidentService;
+        this.planRepository = planRepository;
+        this.previewRepository = previewRepository;
     }
 
     @GetMapping
@@ -100,6 +113,9 @@ public class IncidentController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "targetStatus is required.");
         }
         try {
+            if (request.targetStatus() == IncidentStatus.REMEDIATING) {
+                validatePreviewBindingOnApproval(incidentId, request);
+            }
             Incident updated = incidentService.transitionStatus(
                     incidentId,
                     request.targetStatus(),
@@ -113,6 +129,29 @@ public class IncidentController {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, ex.getMessage());
         } catch (IllegalStateException ex) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, ex.getMessage());
+        }
+    }
+
+    private void validatePreviewBindingOnApproval(UUID incidentId, TransitionIncidentRequest request) {
+        RemediationPlan pending = planRepository.findPendingByIncidentId(incidentId).orElse(null);
+        if (pending == null || pending.actionType() != RemediationActionType.DEDUPLICATE_BATCH) {
+            return;
+        }
+        DeduplicationPreview preview = previewRepository.findByPlanId(pending.id())
+                .orElseThrow(() -> new IllegalStateException(
+                        "Cannot approve DEDUPLICATE_BATCH plan " + pending.id() + " without a persisted dry-run preview."
+                ));
+        if (request.previewId() != null && !request.previewId().equals(preview.id())) {
+            throw new IllegalStateException(
+                    "Stale or mismatched previewId for plan " + pending.id()
+                            + " (submitted=" + request.previewId() + ", current=" + preview.id() + ")."
+            );
+        }
+        if (request.previewVersion() != null && !request.previewVersion().equals(preview.previewVersion())) {
+            throw new IllegalStateException(
+                    "Stale previewVersion for plan " + pending.id()
+                            + " (submitted=" + request.previewVersion() + ", current=" + preview.previewVersion() + ")."
+            );
         }
     }
 

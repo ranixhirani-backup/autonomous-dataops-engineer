@@ -6,6 +6,8 @@ import java.util.UUID;
 
 import com.rani.ai_agent.agent.DataOpsAgentOrchestrator;
 import com.rani.ai_agent.agent.DataOpsAgentOrchestrator.AgentRunSummary;
+import com.rani.ai_agent.agent.remediation.DeduplicatedAuditRecord;
+import com.rani.ai_agent.agent.remediation.DeduplicationPreview;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -50,6 +52,35 @@ public class AgentController {
     public AgentRunSummary getAgentState(@PathVariable UUID incidentId) {
         try {
             return orchestrator.getAgentState(incidentId);
+        } catch (NoSuchElementException ex) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, ex.getMessage());
+        }
+    }
+
+    @GetMapping("/plans/{planId}/preview")
+    public DeduplicationPreview getDeduplicationPreview(@PathVariable UUID planId) {
+        try {
+            return orchestrator.getDeduplicationPreview(planId);
+        } catch (NoSuchElementException ex) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, ex.getMessage());
+        }
+    }
+
+    @PostMapping("/plans/{planId}/preview/refresh")
+    public DeduplicationPreview refreshDeduplicationPreview(@PathVariable UUID planId) {
+        try {
+            return orchestrator.refreshDeduplicationPreview(planId);
+        } catch (NoSuchElementException ex) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, ex.getMessage());
+        } catch (IllegalStateException ex) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, ex.getMessage());
+        }
+    }
+
+    @GetMapping("/plans/{planId}/audits")
+    public List<DeduplicatedAuditRecord> getDeduplicationAudits(@PathVariable UUID planId) {
+        try {
+            return orchestrator.getDeduplicationAudits(planId);
         } catch (NoSuchElementException ex) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, ex.getMessage());
         }

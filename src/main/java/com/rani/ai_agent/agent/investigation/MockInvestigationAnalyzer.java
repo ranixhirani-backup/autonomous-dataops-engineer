@@ -59,7 +59,10 @@ public class MockInvestigationAnalyzer {
                     ? (Map<String, Long>) evidence.quarantinedSummary().getOrDefault("countsByRuleCode", Map.of())
                     : Map.of();
             long duplicates = evidence.curatedStats() != null
-                    ? asLong(evidence.curatedStats().get("exactDuplicateCount"))
+                    ? asLong(evidence.curatedStats().get("crossSheetExactDuplicateCount"))
+                    : 0L;
+            long sameSheetRepeats = evidence.curatedStats() != null
+                    ? asLong(evidence.curatedStats().get("sameSheetRepeatCount"))
                     : 0L;
             long totalQuarantined = evidence.quarantinedSummary() != null
                     ? asLong(evidence.quarantinedSummary().get("totalQuarantined"))
@@ -70,7 +73,7 @@ public class MockInvestigationAnalyzer {
                 supporting.add("Quarantine rule breakdown: " + ruleCounts);
             }
             if (duplicates > 0) {
-                supporting.add("Detected " + duplicates + " exact duplicate row(s) in curated_retail_transaction.");
+                supporting.add("Detected " + duplicates + " CROSS_SHEET_OVERLAP duplicate row(s) under 9-attribute business key (same-sheet repeats preserved=" + sameSheetRepeats + ").");
             }
 
             if ("QUARANTINE_RATE".equals(check) && ruleCounts.containsKey("NEGATIVE_SALE_QUANTITY")

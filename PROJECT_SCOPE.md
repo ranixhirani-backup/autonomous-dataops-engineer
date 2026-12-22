@@ -24,7 +24,7 @@
 | Language | Java 25 LTS | Configured (`<java.version>25</java.version>`) |
 | Framework | Spring Boot `4.2.0` (Web MVC, Actuator) | Configured in `pom.xml` |
 | Build Tool | Apache Maven | Configured (`pom.xml`), Gradle files removed |
-| Database & Migrations | PostgreSQL (Docker Compose) + Spring JDBC + Flyway `12.11.0` | Configured & migrated (`V1`, `V2`, `V3`, `V4`) |
+| Database & Migrations | PostgreSQL (Docker Compose) + Spring JDBC + Flyway `12.11.0` | Configured & migrated (`V1`, `V2`, `V3`, `V4`, `V5`) |
 | Excel Ingestion | Apache POI `6.0.0` (`poi-ooxml` SAX/event API) | Implemented in Phase 1 (`StreamingXlsxReader`) |
 | AI Agent Framework | Spring AI `2.1.1` (`spring-ai-starter-model-google-genai`, `@Tool`, `ChatClient`) + Mock mode | Implemented in Phase 4 |
 
@@ -153,11 +153,17 @@ com.rani.ai_agent
   - Verified live via REST: manual incident creation (`DETECTED` → `OPEN`), lifecycle transition (`OPEN` → `INVESTIGATING`), and persistent timeline retrieval; automatic pipeline failure/quality-anomaly detection verified in integration tests.
 - **Phase 4 — Autonomous AI DataOps Agent (Spring AI + Google Gemini)**:
   - `V4__init_agent_remediation.sql` (`agent_investigation`, `remediation_plan`, `remediation_execution`).
-  - Resilient `GeminiAgentLlmClient` (timeouts, retries, `BeanOutputConverter` validation, deterministic `MOCK` mode without API key).
+  - `V5__init_deduplication_preview_and_audit.sql` (`remediation_dedup_preview`, `deduplicated_audit`, and preview approval binding columns on `remediation_plan`).
+  - Resilient `GeminiAgentLlmClient` (timeouts, retries, `BeanOutputConverter` validation, deterministic `MOCK` mode without API key, verified live with Gemini).
   - Bounded read-only `@Tool` suite (`DataOpsInvestigationTools`), `InvestigationService` separating observed facts from model hypotheses, `RemediationPlanningService` + `RemediationPlanValidator`, human approval integration via existing `POST /api/incidents/{id}/transition`, deterministic guardrail-enforced `RemediationExecutorService`, independent `VerificationService`, `DataOpsAgentOrchestrator`, and `/api/agent` endpoints.
+- **Production-Safe Cross-Sheet Deduplication Remediation**:
+  - Replaced naive 6-column grouping with the full 9-attribute business key (`invoice, stock_code, COALESCE(description, ''), quantity, invoice_timestamp, unit_price, COALESCE(customer_id, ''), country, transaction_type`) under explicit `CROSS_SHEET_OVERLAP` scope (`DeduplicationService`).
+  - Live profiling reproduced on the `1,061,188`-row curated batch (`transformation_run_id = 3d1197ba-8080-4452-bcbf-30416b7b0386`): naive 6-column count was `34,149` (`34,147` under 9 columns, with `2` rows differing in description), `11,802` same-sheet repetitions (`11,482` single-sheet + `320` canonical-sheet inside cross-sheet groups), and **`22,345` true `CROSS_SHEET_OVERLAP` deletions** (`168,930` quantity impact, `377488.4500` revenue impact).
+  - Persists dry-run previews (`remediation_dedup_preview` with version, SHA-256 `eligible_fingerprint`, retained/deleted IDs, quantity & `line_total` impact, affected sheets, and sample pairs) via `/api/agent/plans/{planId}/preview` and `/preview/refresh`.
+  - Binds `POST /api/incidents/{id}/transition` approvals to exact `previewId`/`previewVersion`/`eligibleFingerprint`, acquires `FOR UPDATE` row locks during execution, writes full deleted row snapshots to `deduplicated_audit` (`/api/agent/plans/{planId}/audits`) while leaving `raw_retail_record` immutable, and independently verifies post-dedup invariants (zero cross-sheet duplicates, preserved same-sheet repeats, matching row/quantity/revenue deltas, unchanged raw count) in `VerificationService`.
 
 ### What's Left (Future Enhancements / Optional Hardening)
-- Live end-to-end validation with a real `GEMINI_API_KEY` (`AGENT_MODE=gemini`, `SPRING_AI_CHAT_MODEL=google-genai`) and synthetic fault-injection runs against PostgreSQL.
+- Optional live execution/verification run of the `22,345`-row `CROSS_SHEET_OVERLAP` remediation against the local PostgreSQL batch (after human approval).
 - Optional scheduled auto-triage polling (`@Scheduled`) and batch simulation runner over `online_retail_II.xlsx` chunks.
 
 ---
@@ -181,6 +187,7 @@ com.rani.ai_agent
   - Added `/api/incidents` REST endpoints (`GET` filter/detail/timeline, `POST` create, `/transition`, `/events`) and verified with unit and integration tests (`mvn clean verify`).
 - **Phase 4 — Autonomous AI Agent (Spring AI + Google Gemini) (Completed)**
   - Integrated Spring AI `2.1.1` (`spring-ai-starter-model-google-genai`) with `MOCK` offline mode, bounded `@Tool` investigation tools, structured root-cause analysis, typed remediation planning, existing human approval workflow (`POST /api/incidents/{id}/transition`), deterministic guardrail-enforced execution, independent verification, and `/api/agent` endpoints.
+  - Added production-safe `CROSS_SHEET_OVERLAP` deduplication (`V5`) with 9-attribute business key, persisted dry-run previews, preview-bound human approval & stale-state rejection, `FOR UPDATE` transactional execution, `deduplicated_audit` row snapshots, and independent verification across all 52 automated tests (`mvn clean verify`).
 
 ---
 

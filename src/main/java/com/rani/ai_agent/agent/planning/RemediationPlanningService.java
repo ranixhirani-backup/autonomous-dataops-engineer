@@ -1,6 +1,7 @@
 package com.rani.ai_agent.agent.planning;
 
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -9,6 +10,9 @@ import com.rani.ai_agent.agent.AgentLlmClient;
 import com.rani.ai_agent.agent.AgentMode;
 import com.rani.ai_agent.agent.investigation.AgentInvestigation;
 import com.rani.ai_agent.agent.investigation.InvestigationStatus;
+import com.rani.ai_agent.agent.remediation.DeduplicationPreview;
+import com.rani.ai_agent.agent.remediation.DeduplicationScope;
+import com.rani.ai_agent.agent.remediation.DeduplicationService;
 import com.rani.ai_agent.agent.tools.DataOpsInvestigationTools;
 import com.rani.ai_agent.incident.model.Incident;
 import com.rani.ai_agent.incident.model.IncidentEventType;
@@ -19,6 +23,8 @@ import com.rani.ai_agent.pipeline.transform.TransformationRunRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -36,6 +42,7 @@ public class RemediationPlanningService {
             Choose ONLY one actionType from:
             QUARANTINE_INVALID_ROWS, DEDUPLICATE_BATCH, NORMALIZE_FIELDS, REPLAY_BATCH,
             RETRY_TRANSFORMATION, MARK_CANCELLATION_TYPE, ESCALATE_TO_HUMAN, NO_ACTION_REQUIRED.
+            Only propose DEDUPLICATE_BATCH when crossSheetExactDuplicateCount > 0 (CROSS_SHEET_OVERLAP scope under the 9-attribute key).
             Never include SQL statements, Java code, or shell commands in rationale or parameters.
             When data cannot be safely inferred (e.g. missing prices or missing source files), choose ESCALATE_TO_HUMAN.
             """;
@@ -47,6 +54,8 @@ public class RemediationPlanningService {
     private final DataOpsInvestigationTools tools;
     private final AgentLlmClient llmClient;
     private final MockRemediationPlanner mockPlanner;
+    private final DeduplicationService deduplicationService;
+    private final TransactionTemplate transactionTemplate;
     private final ObjectMapper objectMapper;
 
     public RemediationPlanningService(
@@ -57,6 +66,8 @@ public class RemediationPlanningService {
             DataOpsInvestigationTools tools,
             AgentLlmClient llmClient,
             MockRemediationPlanner mockPlanner,
+            DeduplicationService deduplicationService,
+            PlatformTransactionManager transactionManager,
             ObjectMapper objectMapper
     ) {
         this.incidentService = incidentService;
@@ -66,6 +77,8 @@ public class RemediationPlanningService {
         this.tools = tools;
         this.llmClient = llmClient;
         this.mockPlanner = mockPlanner;
+        this.deduplicationService = deduplicationService;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.objectMapper = objectMapper;
     }
 
@@ -108,13 +121,45 @@ public class RemediationPlanningService {
         }
 
         Instant now = Instant.now();
+        boolean isDedupPlan = draft.actionType() == RemediationActionType.DEDUPLICATE_BATCH;
+        DeduplicationService.CrossSheetComputation dedupComputation = null;
+        if (isDedupPlan) {
+            dedupComputation = deduplicationService.computeCrossSheetOverlap(targetTransformId);
+            if (dedupComputation.deletedIds().isEmpty()) {
+                draft = new ModelPlanDraft(
+                        RemediationActionType.ESCALATE_TO_HUMAN,
+                        "DEDUPLICATE_BATCH skipped because 0 CROSS_SHEET_OVERLAP duplicates exist under the 9-attribute business key.",
+                        Map.of("scope", DeduplicationScope.CROSS_SHEET_OVERLAP.name()),
+                        0L,
+                        RiskLevel.LOW
+                );
+                isDedupPlan = false;
+            }
+        }
+
         boolean escalateImmediate = draft.actionType() == RemediationActionType.ESCALATE_TO_HUMAN;
         PlanApprovalStatus initialApproval = escalateImmediate
                 ? PlanApprovalStatus.REJECTED
                 : PlanApprovalStatus.PENDING_APPROVAL;
 
-        RemediationPlan plan = new RemediationPlan(
-                UUID.randomUUID(),
+        Map<String, String> planParams = new LinkedHashMap<>();
+        if (draft.parameters() != null) {
+            planParams.putAll(draft.parameters());
+        }
+        long estimatedRows = draft.estimatedAffectedRows();
+        if (isDedupPlan && dedupComputation != null) {
+            estimatedRows = dedupComputation.deletedIds().size();
+            planParams.put("scope", DeduplicationScope.CROSS_SHEET_OVERLAP.name());
+            planParams.put("businessKey", DeduplicationService.BUSINESS_KEY_DEFINITION);
+            planParams.put("eligibleFingerprint", dedupComputation.eligibleFingerprint());
+            planParams.put("quantityImpact", dedupComputation.quantityImpact().toPlainString());
+            planParams.put("lineTotalImpact", dedupComputation.lineTotalImpact().toPlainString());
+            planParams.put("sameSheetPreservedCount", Long.toString(dedupComputation.sameSheetPreservedCount()));
+        }
+
+        UUID planId = UUID.randomUUID();
+        RemediationPlan initialPlan = new RemediationPlan(
+                planId,
                 incident.id(),
                 investigation.id(),
                 draft.actionType(),
@@ -122,8 +167,8 @@ public class RemediationPlanningService {
                 targetIngestionId,
                 targetTransformId,
                 draft.rationale().trim(),
-                draft.parameters() != null ? draft.parameters() : Map.of(),
-                draft.estimatedAffectedRows(),
+                planParams,
+                estimatedRows,
                 draft.riskLevel() != null ? draft.riskLevel() : RiskLevel.MEDIUM,
                 incident.id() + ":" + investigation.id() + ":" + draft.actionType().name(),
                 null,
@@ -132,20 +177,36 @@ public class RemediationPlanningService {
                 now,
                 now
         );
-        planRepository.insert(plan);
 
-        String metadataJson = objectMapper.writeValueAsString(Map.of(
-                "planId", plan.id().toString(),
-                "actionType", plan.actionType().name(),
-                "approvalStatus", plan.approvalStatus().name(),
-                "riskLevel", plan.riskLevel().name(),
-                "estimatedAffectedRows", plan.estimatedAffectedRows()
-        ));
+        boolean generatePreview = isDedupPlan && !escalateImmediate;
+        DeduplicationPreview preview = transactionTemplate.execute(status -> {
+            planRepository.insert(initialPlan);
+            if (generatePreview) {
+                return deduplicationService.generatePreview(planId, targetTransformId);
+            }
+            return null;
+        });
+
+        Map<String, Object> eventMetadata = new LinkedHashMap<>();
+        eventMetadata.put("planId", initialPlan.id().toString());
+        eventMetadata.put("actionType", initialPlan.actionType().name());
+        eventMetadata.put("approvalStatus", initialPlan.approvalStatus().name());
+        eventMetadata.put("riskLevel", initialPlan.riskLevel().name());
+        eventMetadata.put("estimatedAffectedRows", initialPlan.estimatedAffectedRows());
+        if (preview != null) {
+            eventMetadata.put("scope", preview.scope().name());
+            eventMetadata.put("previewId", preview.id().toString());
+            eventMetadata.put("previewVersion", preview.previewVersion());
+            eventMetadata.put("eligibleFingerprint", preview.eligibleFingerprint());
+            eventMetadata.put("quantityImpact", preview.quantityImpact().toPlainString());
+            eventMetadata.put("lineTotalImpact", preview.lineTotalImpact().toPlainString());
+        }
+        String metadataJson = objectMapper.writeValueAsString(eventMetadata);
         incidentService.addEvent(
                 incident.id(),
                 IncidentEventType.PLAN_PROPOSED,
                 AGENT_ACTOR,
-                "Proposed " + plan.actionType() + " (risk=" + plan.riskLevel() + "): " + plan.rationale(),
+                "Proposed " + initialPlan.actionType() + " (risk=" + initialPlan.riskLevel() + "): " + initialPlan.rationale(),
                 metadataJson
         );
 
@@ -154,7 +215,7 @@ public class RemediationPlanningService {
                     incident.id(),
                     IncidentStatus.ESCALATED,
                     AGENT_ACTOR,
-                    "Escalated to human: " + plan.rationale(),
+                    "Escalated to human: " + initialPlan.rationale(),
                     investigation.probableRootCause(),
                     null
             );
@@ -169,7 +230,7 @@ public class RemediationPlanningService {
             );
         }
 
-        return plan;
+        return initialPlan;
     }
 
     private UUID resolveTransformationRunId(Incident incident) {

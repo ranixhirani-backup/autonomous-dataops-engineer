@@ -77,7 +77,9 @@ class DataOpsInvestigationToolsTest {
 
         Map<String, Object> curatedStats = tools.getCuratedTransactionStats(transformRun.id().toString());
         assertThat(curatedStats.get("totalCurated")).isEqualTo(3L);
-        assertThat(curatedStats.get("exactDuplicateCount")).isEqualTo(1L);
+        assertThat(curatedStats.get("crossSheetExactDuplicateCount")).isEqualTo(0L);
+        assertThat(curatedStats.get("sameSheetRepeatCount")).isEqualTo(1L);
+        assertThat(curatedStats.get("exactDuplicateCount")).isEqualTo(0L);
     }
 
     @Test

@@ -71,13 +71,13 @@ public class MockRemediationPlanner {
             Map<String, Object> quarantined = tools.getQuarantinedSummaryAndSamples(incident.transformationRunId().toString());
             Map<String, Long> byRule = (Map<String, Long>) quarantined.getOrDefault("countsByRuleCode", Map.of());
             Map<String, Object> curated = tools.getCuratedTransactionStats(incident.transformationRunId().toString());
-            long duplicates = asLong(curated.get("exactDuplicateCount"));
+            long duplicates = asLong(curated.get("crossSheetExactDuplicateCount"));
 
             if (duplicates > 0) {
                 return new ModelPlanDraft(
                         RemediationActionType.DEDUPLICATE_BATCH,
-                        "Remove " + duplicates + " exact duplicate row(s) from curated_retail_transaction while keeping raw data immutable.",
-                        Map.of(),
+                        "Remove " + duplicates + " CROSS_SHEET_OVERLAP duplicate row(s) under the 9-attribute business key while preserving same-sheet repetitions and immutable raw data.",
+                        Map.of("scope", "CROSS_SHEET_OVERLAP"),
                         duplicates,
                         RiskLevel.LOW
                 );

@@ -1,11 +1,15 @@
 package com.rani.ai_agent.pipeline.curated;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -111,22 +115,215 @@ public class CuratedRetailTransactionRepository {
                 });
     }
 
+    private static final int DELETE_BATCH_SIZE = 1000;
+
+    public record CuratedRowWithSheet(CuratedRetailTransaction transaction, String sheetName) {
+    }
+
+    public record BatchTotals(long rowCount, long totalQuantity, BigDecimal totalLineAmount) {
+    }
+
+    private record NineAttributeBusinessKey(
+            String invoice,
+            String stockCode,
+            String descriptionKey,
+            int quantity,
+            Instant invoiceTimestamp,
+            BigDecimal normalizedUnitPrice,
+            String customerIdKey,
+            String country,
+            TransactionType transactionType
+    ) {
+        static NineAttributeBusinessKey from(CuratedRetailTransaction tx) {
+            return new NineAttributeBusinessKey(
+                    tx.invoice(),
+                    tx.stockCode(),
+                    tx.description() != null ? tx.description() : "",
+                    tx.quantity(),
+                    tx.invoiceTimestamp(),
+                    tx.unitPrice() != null ? tx.unitPrice().stripTrailingZeros() : BigDecimal.ZERO,
+                    tx.customerId() != null ? tx.customerId() : "",
+                    tx.country(),
+                    tx.transactionType()
+            );
+        }
+    }
+
+    /**
+     * Counts redundant cross-sheet duplicate rows under the 9-attribute business key and
+     * {@code CROSS_SHEET_OVERLAP} scope (same-sheet repetitions and differing descriptions are excluded).
+     */
     public long countExactDuplicates(UUID transformationRunId) {
-        String sql = """
+        return countCrossSheetExactDuplicates(transformationRunId);
+    }
+
+    public long countCrossSheetExactDuplicates(UUID transformationRunId) {
+        List<CuratedRowWithSheet> candidates = findCrossSheetOverlapCandidates(transformationRunId);
+        if (candidates.isEmpty()) {
+            return 0L;
+        }
+        long deleteCount = 0L;
+        for (List<CuratedRowWithSheet> group : groupByNineAttributeKey(candidates).values()) {
+            String canonicalSheet = group.get(0).sheetName();
+            for (CuratedRowWithSheet row : group) {
+                if (!canonicalSheet.equals(row.sheetName())) {
+                    deleteCount++;
+                }
+            }
+        }
+        return deleteCount;
+    }
+
+    /**
+     * Counts extra copies within the same source sheet (both single-sheet-only repeat groups
+     * and canonical-sheet repetitions inside cross-sheet overlap groups) that must be preserved.
+     */
+    public long countSameSheetRepetitions(UUID transformationRunId) {
+        String singleSheetSql = """
                 SELECT COALESCE(SUM(cnt - 1), 0)
                 FROM (
                     SELECT COUNT(*) AS cnt
+                    FROM curated_retail_transaction c
+                    JOIN raw_retail_record r ON r.id = c.raw_record_id
+                    WHERE c.transformation_run_id = :runId
+                    GROUP BY c.invoice,
+                             c.stock_code,
+                             COALESCE(c.description, ''),
+                             c.quantity,
+                             c.invoice_timestamp,
+                             c.unit_price,
+                             COALESCE(c.customer_id, ''),
+                             c.country,
+                             c.transaction_type
+                    HAVING COUNT(*) > 1 AND MIN(r.sheet_name) = MAX(r.sheet_name)
+                ) s
+                """;
+        Long singleSheetCount = jdbcClient.sql(singleSheetSql)
+                .param("runId", transformationRunId)
+                .query(Long.class)
+                .single();
+        long preserved = singleSheetCount != null ? singleSheetCount : 0L;
+
+        List<CuratedRowWithSheet> candidates = findCrossSheetOverlapCandidates(transformationRunId);
+        for (List<CuratedRowWithSheet> group : groupByNineAttributeKey(candidates).values()) {
+            String canonicalSheet = group.get(0).sheetName();
+            long canonicalCount = group.stream()
+                    .filter(r -> canonicalSheet.equals(r.sheetName()))
+                    .count();
+            if (canonicalCount > 1) {
+                preserved += (canonicalCount - 1);
+            }
+        }
+        return preserved;
+    }
+
+    /**
+     * Counts groups matching on all non-description attributes that differ in description.
+     */
+    public long countDifferingDescriptionGroups(UUID transformationRunId) {
+        String sql = """
+                SELECT COUNT(*)
+                FROM (
+                    SELECT 1
                     FROM curated_retail_transaction
                     WHERE transformation_run_id = :runId
-                    GROUP BY invoice, stock_code, quantity, invoice_timestamp, unit_price, country
-                    HAVING COUNT(*) > 1
-                ) dup
+                    GROUP BY invoice, stock_code, quantity, invoice_timestamp,
+                             unit_price, COALESCE(customer_id, ''), country, transaction_type
+                    HAVING MIN(COALESCE(description, '')) <> MAX(COALESCE(description, ''))
+                ) diff
                 """;
         Long count = jdbcClient.sql(sql)
                 .param("runId", transformationRunId)
                 .query(Long.class)
                 .single();
         return count != null ? count : 0L;
+    }
+
+    /**
+     * Returns all curated rows (joined with {@code raw_retail_record.sheet_name}, ordered by {@code c.id ASC})
+     * belonging to 9-attribute business-key groups present in more than one source sheet.
+     */
+    public List<CuratedRowWithSheet> findCrossSheetOverlapCandidates(UUID transformationRunId) {
+        String sql = """
+                SELECT c.id, c.transformation_run_id, c.raw_record_id, c.ingestion_run_id,
+                       c.invoice, c.stock_code, c.description, c.quantity,
+                       c.invoice_timestamp, c.unit_price, c.line_total,
+                       c.customer_id, c.country, c.transaction_type, c.transformed_at,
+                       r.sheet_name
+                FROM curated_retail_transaction c
+                JOIN raw_retail_record r ON r.id = c.raw_record_id
+                JOIN (
+                    SELECT c2.invoice,
+                           c2.stock_code,
+                           COALESCE(c2.description, '') AS desc_key,
+                           c2.quantity,
+                           c2.invoice_timestamp,
+                           c2.unit_price,
+                           COALESCE(c2.customer_id, '') AS cust_key,
+                           c2.country,
+                           c2.transaction_type
+                    FROM curated_retail_transaction c2
+                    JOIN raw_retail_record r2 ON r2.id = c2.raw_record_id
+                    WHERE c2.transformation_run_id = :runId
+                    GROUP BY c2.invoice,
+                             c2.stock_code,
+                             COALESCE(c2.description, ''),
+                             c2.quantity,
+                             c2.invoice_timestamp,
+                             c2.unit_price,
+                             COALESCE(c2.customer_id, ''),
+                             c2.country,
+                             c2.transaction_type
+                    HAVING MIN(r2.sheet_name) <> MAX(r2.sheet_name)
+                ) dup
+                  ON c.invoice = dup.invoice
+                 AND c.stock_code = dup.stock_code
+                 AND COALESCE(c.description, '') = dup.desc_key
+                 AND c.quantity = dup.quantity
+                 AND c.invoice_timestamp = dup.invoice_timestamp
+                 AND c.unit_price = dup.unit_price
+                 AND COALESCE(c.customer_id, '') = dup.cust_key
+                 AND c.country = dup.country
+                 AND c.transaction_type = dup.transaction_type
+                WHERE c.transformation_run_id = :runId
+                ORDER BY c.id ASC
+                """;
+        return jdbcClient.sql(sql)
+                .param("runId", transformationRunId)
+                .query((rs, rowNum) -> new CuratedRowWithSheet(mapRow(rs, rowNum), rs.getString("sheet_name")))
+                .list();
+    }
+
+    public BatchTotals summarizeTotals(UUID transformationRunId) {
+        String sql = """
+                SELECT COUNT(*) AS row_count,
+                       COALESCE(SUM(quantity), 0) AS total_quantity,
+                       COALESCE(SUM(line_total), 0) AS total_line_amount
+                FROM curated_retail_transaction
+                WHERE transformation_run_id = :runId
+                """;
+        return jdbcClient.sql(sql)
+                .param("runId", transformationRunId)
+                .query((rs, rowNum) -> {
+                    BigDecimal lineSum = rs.getBigDecimal("total_line_amount");
+                    return new BatchTotals(
+                            rs.getLong("row_count"),
+                            rs.getLong("total_quantity"),
+                            (lineSum != null ? lineSum : BigDecimal.ZERO).setScale(4, RoundingMode.HALF_UP)
+                    );
+                })
+                .single();
+    }
+
+    private static Map<NineAttributeBusinessKey, List<CuratedRowWithSheet>> groupByNineAttributeKey(
+            List<CuratedRowWithSheet> rows
+    ) {
+        Map<NineAttributeBusinessKey, List<CuratedRowWithSheet>> grouped = new LinkedHashMap<>();
+        for (CuratedRowWithSheet row : rows) {
+            grouped.computeIfAbsent(NineAttributeBusinessKey.from(row.transaction()), k -> new ArrayList<>())
+                    .add(row);
+        }
+        return grouped;
     }
 
     public long countMissingCustomerId(UUID transformationRunId) {
@@ -150,20 +347,24 @@ public class CuratedRetailTransactionRepository {
                 .single();
     }
 
+    /**
+     * Deletes redundant cross-sheet overlap copies using the 9-attribute business key.
+     */
     public int deleteExactDuplicates(UUID transformationRunId) {
-        String sql = """
-                DELETE FROM curated_retail_transaction
-                WHERE transformation_run_id = :runId
-                  AND id NOT IN (
-                      SELECT MIN(id)
-                      FROM curated_retail_transaction
-                      WHERE transformation_run_id = :runId
-                      GROUP BY invoice, stock_code, quantity, invoice_timestamp, unit_price, country
-                  )
-                """;
-        return jdbcClient.sql(sql)
-                .param("runId", transformationRunId)
-                .update();
+        List<CuratedRowWithSheet> candidates = findCrossSheetOverlapCandidates(transformationRunId);
+        if (candidates.isEmpty()) {
+            return 0;
+        }
+        List<Long> idsToDelete = new ArrayList<>();
+        for (List<CuratedRowWithSheet> group : groupByNineAttributeKey(candidates).values()) {
+            String canonicalSheet = group.get(0).sheetName();
+            for (CuratedRowWithSheet row : group) {
+                if (!canonicalSheet.equals(row.sheetName())) {
+                    idsToDelete.add(row.transaction().id());
+                }
+            }
+        }
+        return deleteByIds(idsToDelete);
     }
 
     public int backfillBlankDescriptionsFromStockCode(UUID transformationRunId) {
@@ -195,9 +396,15 @@ public class CuratedRetailTransactionRepository {
         if (ids == null || ids.isEmpty()) {
             return 0;
         }
-        return jdbcClient.sql("DELETE FROM curated_retail_transaction WHERE id IN (:ids)")
-                .param("ids", ids)
-                .update();
+        int totalDeleted = 0;
+        for (int start = 0; start < ids.size(); start += DELETE_BATCH_SIZE) {
+            int end = Math.min(start + DELETE_BATCH_SIZE, ids.size());
+            List<Long> chunk = ids.subList(start, end);
+            totalDeleted += jdbcClient.sql("DELETE FROM curated_retail_transaction WHERE id IN (:ids)")
+                    .param("ids", chunk)
+                    .update();
+        }
+        return totalDeleted;
     }
 
     private static void bindInsertParameters(PreparedStatement ps, CuratedRetailTransaction tx) throws SQLException {

@@ -10,6 +10,7 @@ import com.rani.ai_agent.agent.AgentLlmClient;
 import com.rani.ai_agent.agent.AgentMode;
 import com.rani.ai_agent.agent.investigation.AgentInvestigation;
 import com.rani.ai_agent.agent.investigation.InvestigationService;
+import com.rani.ai_agent.agent.remediation.DeduplicationService;
 import com.rani.ai_agent.agent.tools.DataOpsInvestigationTools;
 import com.rani.ai_agent.incident.model.Incident;
 import com.rani.ai_agent.incident.model.IncidentEventType;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.ObjectMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -62,6 +64,12 @@ class RemediationPlanningServiceTest {
 
     @Autowired
     private RemediationPlanRepository planRepository;
+
+    @Autowired
+    private DeduplicationService deduplicationService;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
 
     @Autowired
     private RemediationPlanValidator validator;
@@ -157,6 +165,8 @@ class RemediationPlanningServiceTest {
                 tools,
                 unsafeGemini,
                 mockPlanner,
+                deduplicationService,
+                transactionManager,
                 objectMapper
         );
 

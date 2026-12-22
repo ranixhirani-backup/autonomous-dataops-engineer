@@ -70,6 +70,9 @@ public class RemediationExecutorService {
     private final IncidentService incidentService;
     private final RemediationPlanRepository planRepository;
     private final RemediationExecutionRepository executionRepository;
+    private final DeduplicationPreviewRepository previewRepository;
+    private final DeduplicatedAuditRepository auditRepository;
+    private final DeduplicationService deduplicationService;
     private final PipelineRunRepository pipelineRunRepository;
     private final RawRetailRecordRepository rawRetailRecordRepository;
     private final TransformationRunRepository transformationRunRepository;
@@ -86,6 +89,9 @@ public class RemediationExecutorService {
             IncidentService incidentService,
             RemediationPlanRepository planRepository,
             RemediationExecutionRepository executionRepository,
+            DeduplicationPreviewRepository previewRepository,
+            DeduplicatedAuditRepository auditRepository,
+            DeduplicationService deduplicationService,
             PipelineRunRepository pipelineRunRepository,
             RawRetailRecordRepository rawRetailRecordRepository,
             TransformationRunRepository transformationRunRepository,
@@ -101,6 +107,9 @@ public class RemediationExecutorService {
         this.incidentService = incidentService;
         this.planRepository = planRepository;
         this.executionRepository = executionRepository;
+        this.previewRepository = previewRepository;
+        this.auditRepository = auditRepository;
+        this.deduplicationService = deduplicationService;
         this.pipelineRunRepository = pipelineRunRepository;
         this.rawRetailRecordRepository = rawRetailRecordRepository;
         this.transformationRunRepository = transformationRunRepository;
@@ -136,6 +145,10 @@ public class RemediationExecutorService {
             throw new IllegalStateException(
                     "Incident " + incident.id() + " must be in REMEDIATING status to execute plan (current=" + incident.status() + ")"
             );
+        }
+
+        if (plan.actionType() == RemediationActionType.DEDUPLICATE_BATCH) {
+            return executeAtomicDeduplicateBatch(planId, executedBy);
         }
 
         Instant startedAt = Instant.now();
@@ -355,6 +368,181 @@ public class RemediationExecutorService {
         });
     }
 
+    private RemediationExecution executeAtomicDeduplicateBatch(UUID planId, String executedBy) {
+        Instant startedAt = Instant.now();
+        RemediationPlan initialPlan = planRepository.findById(planId)
+                .orElseThrow(() -> new IllegalArgumentException("Remediation plan not found: " + planId));
+        Incident incident = incidentService.getIncident(initialPlan.incidentId());
+        String beforeJson = captureBeforeMetrics(initialPlan);
+
+        try {
+            RemediationExecution txResult = transactionTemplate.execute(status -> {
+                RemediationPlan lockedPlan = planRepository.findByIdForUpdate(planId)
+                        .orElseThrow(() -> new IllegalArgumentException("Remediation plan not found: " + planId));
+
+                Optional<RemediationExecution> concurrentExisting = executionRepository.findByPlanId(planId);
+                if (concurrentExisting.isPresent()) {
+                    return concurrentExisting.get();
+                }
+                if (lockedPlan.approvalStatus() != PlanApprovalStatus.APPROVED) {
+                    throw new IllegalStateException(
+                            "Plan " + planId + " cannot execute without APPROVED status (current="
+                                    + lockedPlan.approvalStatus() + ")"
+                    );
+                }
+
+                String guardrailError = checkGuardrails(lockedPlan);
+                if (guardrailError != null) {
+                    throw new IllegalStateException(guardrailError);
+                }
+
+                UUID transformRunId = requireTransformRunId(lockedPlan);
+                DeduplicationPreview preview = previewRepository.findByPlanId(planId)
+                        .orElseThrow(() -> new StaleDeduplicationPreviewException(
+                                "No dry-run deduplication preview found for plan " + planId
+                        ));
+
+                Instant finishedAt = Instant.now();
+                UUID executionId = UUID.randomUUID();
+                List<DeduplicatedAuditRecord> audits = deduplicationService.validateAndBuildAuditRecords(
+                        executionId,
+                        lockedPlan,
+                        preview,
+                        finishedAt
+                );
+
+                String summary = "Removed " + audits.size()
+                        + " CROSS_SHEET_OVERLAP duplicate curated row(s) matching preview v"
+                        + preview.previewVersion() + " (preserved " + preview.sameSheetPreservedCount()
+                        + " same-sheet repeat(s), qtyImpact=" + preview.quantityImpact().toPlainString()
+                        + ", lineTotalImpact=" + preview.lineTotalImpact().toPlainString() + ").";
+
+                RemediationExecution execution = new RemediationExecution(
+                        executionId,
+                        lockedPlan.id(),
+                        lockedPlan.incidentId(),
+                        lockedPlan.actionType(),
+                        RemediationExecutionStatus.SUCCEEDED,
+                        audits.size(),
+                        lockedPlan.targetIngestionRunId(),
+                        transformRunId,
+                        beforeJson,
+                        null,
+                        null,
+                        summary,
+                        executedBy,
+                        startedAt,
+                        finishedAt
+                );
+                executionRepository.insert(execution);
+                auditRepository.batchInsert(audits, 1000);
+
+                int deleted = curatedRepository.deleteByIds(preview.deletedIds());
+                if (deleted != preview.deletionCount()) {
+                    throw new IllegalStateException(
+                            "Deleted row count (" + deleted + ") did not match preview deletionCount ("
+                                    + preview.deletionCount() + "); rolling back transaction."
+                    );
+                }
+
+                planRepository.updateApproval(
+                        lockedPlan.id(),
+                        PlanApprovalStatus.EXECUTED,
+                        lockedPlan.approvedBy(),
+                        lockedPlan.approvedAt(),
+                        null,
+                        finishedAt
+                );
+                return execution;
+            });
+
+            if (txResult == null) {
+                throw new IllegalStateException("Deduplication transaction returned null execution.");
+            }
+
+            // If a concurrent thread already completed execution + transition, return without duplicating events
+            Incident latest = incidentService.getIncident(incident.id());
+            if (latest.status() == IncidentStatus.REMEDIATING) {
+                incidentService.addEvent(
+                        incident.id(),
+                        IncidentEventType.REMEDIATION_EXECUTED,
+                        executedBy,
+                        "Executed " + initialPlan.actionType() + " (rowsAffected=" + txResult.rowsAffected() + "): "
+                                + txResult.verificationSummary(),
+                        objectMapper.writeValueAsString(Map.of(
+                                "executionId", txResult.id().toString(),
+                                "planId", initialPlan.id().toString(),
+                                "actionType", initialPlan.actionType().name(),
+                                "rowsAffected", txResult.rowsAffected()
+                        ))
+                );
+                incidentService.transitionStatus(
+                        incident.id(),
+                        IncidentStatus.VERIFYING,
+                        AGENT_ACTOR,
+                        "Cross-sheet deduplication executed; starting independent verification.",
+                        null,
+                        null
+                );
+            }
+            return txResult;
+        } catch (RuntimeException ex) {
+            Optional<RemediationExecution> alreadyDone = executionRepository.findByPlanId(planId);
+            if (alreadyDone.isPresent()) {
+                return alreadyDone.get();
+            }
+            String message = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+            log.error("Atomic deduplication failed or rejected for plan {}: {}", planId, message, ex);
+            Instant finishedAt = Instant.now();
+            RemediationExecution failed = new RemediationExecution(
+                    UUID.randomUUID(),
+                    initialPlan.id(),
+                    incident.id(),
+                    initialPlan.actionType(),
+                    ex instanceof StaleDeduplicationPreviewException
+                            ? RemediationExecutionStatus.ESCALATED
+                            : RemediationExecutionStatus.FAILED,
+                    0L,
+                    null,
+                    null,
+                    beforeJson,
+                    null,
+                    false,
+                    message,
+                    executedBy,
+                    startedAt,
+                    finishedAt
+            );
+            executionRepository.insert(failed);
+            planRepository.updateApproval(
+                    initialPlan.id(),
+                    ex instanceof StaleDeduplicationPreviewException
+                            ? PlanApprovalStatus.REJECTED
+                            : PlanApprovalStatus.FAILED,
+                    initialPlan.approvedBy(),
+                    initialPlan.approvedAt(),
+                    message,
+                    finishedAt
+            );
+            incidentService.addEvent(
+                    incident.id(),
+                    IncidentEventType.REMEDIATION_EXECUTED,
+                    executedBy,
+                    "Remediation blocked/failed: " + message,
+                    null
+            );
+            incidentService.transitionStatus(
+                    incident.id(),
+                    IncidentStatus.ESCALATED,
+                    AGENT_ACTOR,
+                    "Deduplication failed/rejected (" + message + "); escalated to human.",
+                    null,
+                    null
+            );
+            return failed;
+        }
+    }
+
     private ExecutionOutcome executeDeduplicateBatch(RemediationPlan plan) {
         UUID transformRunId = requireTransformRunId(plan);
         Integer deleted = transactionTemplate.execute(status -> curatedRepository.deleteExactDuplicates(transformRunId));
@@ -488,11 +676,19 @@ public class RemediationExecutorService {
         Map<String, Object> metrics = new LinkedHashMap<>();
         if (plan.targetTransformationRunId() != null) {
             UUID trId = plan.targetTransformationRunId();
-            metrics.put("curatedCount", curatedRepository.countByTransformationRunId(trId));
+            CuratedRetailTransactionRepository.BatchTotals totals = curatedRepository.summarizeTotals(trId);
+            long crossSheetDuplicates = curatedRepository.countCrossSheetExactDuplicates(trId);
+            long sameSheetRepeats = curatedRepository.countSameSheetRepetitions(trId);
+            metrics.put("curatedCount", totals.rowCount());
+            metrics.put("totalQuantity", totals.totalQuantity());
+            metrics.put("totalLineAmount", totals.totalLineAmount().toPlainString());
             metrics.put("quarantinedCount", quarantinedRepository.countByTransformationRunId(trId));
-            metrics.put("exactDuplicateCount", curatedRepository.countExactDuplicates(trId));
+            metrics.put("exactDuplicateCount", crossSheetDuplicates);
+            metrics.put("crossSheetExactDuplicateCount", crossSheetDuplicates);
+            metrics.put("sameSheetRepeatCount", sameSheetRepeats);
             metrics.put("missingDescriptionCount", curatedRepository.countMissingDescription(trId));
-        } else if (plan.targetIngestionRunId() != null) {
+        }
+        if (plan.targetIngestionRunId() != null) {
             metrics.put("rawCount", rawRetailRecordRepository.countByRunId(plan.targetIngestionRunId()));
         }
         return objectMapper.writeValueAsString(metrics);

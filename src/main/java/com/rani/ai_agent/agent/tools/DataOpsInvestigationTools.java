@@ -255,14 +255,19 @@ public class DataOpsInvestigationTools {
         }
         long totalCurated = curatedRepository.countByTransformationRunId(id);
         Map<String, Long> byType = curatedRepository.countByTransactionType(id);
-        long exactDuplicates = curatedRepository.countExactDuplicates(id);
+        long crossSheetDuplicates = curatedRepository.countCrossSheetExactDuplicates(id);
+        long sameSheetRepeats = curatedRepository.countSameSheetRepetitions(id);
+        long differingDescriptions = curatedRepository.countDifferingDescriptionGroups(id);
         long missingCustomer = curatedRepository.countMissingCustomerId(id);
         long missingDescription = curatedRepository.countMissingDescription(id);
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("totalCurated", totalCurated);
         out.put("countsByTransactionType", byType);
-        out.put("exactDuplicateCount", exactDuplicates);
+        out.put("crossSheetExactDuplicateCount", crossSheetDuplicates);
+        out.put("sameSheetRepeatCount", sameSheetRepeats);
+        out.put("differingDescriptionMatchCount", differingDescriptions);
+        out.put("exactDuplicateCount", crossSheetDuplicates);
         out.put("missingCustomerIdCount", missingCustomer);
         out.put("missingDescriptionCount", missingDescription);
         return out;

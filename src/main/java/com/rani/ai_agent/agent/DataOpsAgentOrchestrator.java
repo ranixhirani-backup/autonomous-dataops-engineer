@@ -2,6 +2,7 @@ package com.rani.ai_agent.agent;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.UUID;
 
 import com.rani.ai_agent.agent.investigation.AgentInvestigation;
@@ -11,6 +12,11 @@ import com.rani.ai_agent.agent.investigation.InvestigationStatus;
 import com.rani.ai_agent.agent.planning.RemediationPlan;
 import com.rani.ai_agent.agent.planning.RemediationPlanRepository;
 import com.rani.ai_agent.agent.planning.RemediationPlanningService;
+import com.rani.ai_agent.agent.remediation.DeduplicatedAuditRecord;
+import com.rani.ai_agent.agent.remediation.DeduplicatedAuditRepository;
+import com.rani.ai_agent.agent.remediation.DeduplicationPreview;
+import com.rani.ai_agent.agent.remediation.DeduplicationPreviewRepository;
+import com.rani.ai_agent.agent.remediation.DeduplicationService;
 import com.rani.ai_agent.agent.remediation.RemediationExecution;
 import com.rani.ai_agent.agent.remediation.RemediationExecutionRepository;
 import com.rani.ai_agent.incident.model.Incident;
@@ -32,6 +38,9 @@ public class DataOpsAgentOrchestrator {
     private final AgentInvestigationRepository investigationRepository;
     private final RemediationPlanRepository planRepository;
     private final RemediationExecutionRepository executionRepository;
+    private final DeduplicationPreviewRepository previewRepository;
+    private final DeduplicatedAuditRepository auditRepository;
+    private final DeduplicationService deduplicationService;
 
     public DataOpsAgentOrchestrator(
             IncidentService incidentService,
@@ -39,7 +48,10 @@ public class DataOpsAgentOrchestrator {
             RemediationPlanningService planningService,
             AgentInvestigationRepository investigationRepository,
             RemediationPlanRepository planRepository,
-            RemediationExecutionRepository executionRepository
+            RemediationExecutionRepository executionRepository,
+            DeduplicationPreviewRepository previewRepository,
+            DeduplicatedAuditRepository auditRepository,
+            DeduplicationService deduplicationService
     ) {
         this.incidentService = incidentService;
         this.investigationService = investigationService;
@@ -47,6 +59,9 @@ public class DataOpsAgentOrchestrator {
         this.investigationRepository = investigationRepository;
         this.planRepository = planRepository;
         this.executionRepository = executionRepository;
+        this.previewRepository = previewRepository;
+        this.auditRepository = auditRepository;
+        this.deduplicationService = deduplicationService;
     }
 
     public record AgentRunSummary(
@@ -88,5 +103,21 @@ public class DataOpsAgentOrchestrator {
         RemediationPlan plan = planRepository.findLatestByIncidentId(incidentId).orElse(null);
         List<RemediationExecution> executions = executionRepository.findByIncidentId(incidentId);
         return new AgentRunSummary(incident, investigation, plan, executions);
+    }
+
+    public DeduplicationPreview getDeduplicationPreview(UUID planId) {
+        return previewRepository.findByPlanId(planId)
+                .orElseThrow(() -> new NoSuchElementException("Deduplication preview not found for plan: " + planId));
+    }
+
+    public DeduplicationPreview refreshDeduplicationPreview(UUID planId) {
+        return deduplicationService.refreshPreview(planId);
+    }
+
+    public List<DeduplicatedAuditRecord> getDeduplicationAudits(UUID planId) {
+        if (planRepository.findById(planId).isEmpty()) {
+            throw new NoSuchElementException("Remediation plan not found: " + planId);
+        }
+        return auditRepository.findByPlanId(planId);
     }
 }

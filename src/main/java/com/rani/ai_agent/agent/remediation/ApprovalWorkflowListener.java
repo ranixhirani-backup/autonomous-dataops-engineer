@@ -24,17 +24,20 @@ import org.springframework.transaction.event.TransactionalEventListener;
 public class ApprovalWorkflowListener {
 
     private final RemediationPlanRepository planRepository;
+    private final DeduplicationPreviewRepository previewRepository;
     private final RemediationExecutorService executorService;
     private final VerificationService verificationService;
     private final IncidentService incidentService;
 
     public ApprovalWorkflowListener(
             RemediationPlanRepository planRepository,
+            DeduplicationPreviewRepository previewRepository,
             RemediationExecutorService executorService,
             VerificationService verificationService,
             IncidentService incidentService
     ) {
         this.planRepository = planRepository;
+        this.previewRepository = previewRepository;
         this.executorService = executorService;
         this.verificationService = verificationService;
         this.incidentService = incidentService;
@@ -55,14 +58,36 @@ public class ApprovalWorkflowListener {
         Instant now = Instant.now();
 
         if (event.updated().status() == IncidentStatus.REMEDIATING) {
-            planRepository.updateApproval(
-                    pending.id(),
-                    PlanApprovalStatus.APPROVED,
-                    event.actor(),
-                    now,
-                    null,
-                    now
-            );
+            if (pending.actionType() == RemediationActionType.DEDUPLICATE_BATCH) {
+                Optional<DeduplicationPreview> previewOpt = previewRepository.findByPlanId(pending.id());
+                if (previewOpt.isEmpty()) {
+                    String reason = "DEDUPLICATE_BATCH plan " + pending.id() + " is missing a persisted dry-run preview.";
+                    planRepository.updateApproval(pending.id(), PlanApprovalStatus.REJECTED, event.actor(), now, reason, now);
+                    incidentService.transitionStatus(event.updated().id(), IncidentStatus.ESCALATED, "AGENT", reason, null, null);
+                    return;
+                }
+                DeduplicationPreview preview = previewOpt.get();
+                planRepository.updateApprovalWithPreview(
+                        pending.id(),
+                        PlanApprovalStatus.APPROVED,
+                        event.actor(),
+                        now,
+                        null,
+                        preview.id(),
+                        preview.previewVersion(),
+                        preview.eligibleFingerprint(),
+                        now
+                );
+            } else {
+                planRepository.updateApproval(
+                        pending.id(),
+                        PlanApprovalStatus.APPROVED,
+                        event.actor(),
+                        now,
+                        null,
+                        now
+                );
+            }
             RemediationExecution execution = executorService.executeApprovedPlan(pending.id(), event.actor());
             Incident latestIncident = incidentService.getIncident(event.updated().id());
             if (latestIncident.status() == IncidentStatus.VERIFYING) {
